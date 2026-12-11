@@ -120,6 +120,12 @@ enum WMTResourceOptions : uint64_t {
   WMTResourceHazardTrackingModeTracked = 512,
   WMTResourceOptionCPUCacheModeDefault = 0,
   WMTResourceOptionCPUCacheModeWriteCombined = 1,
+  /* iOS-Madeira, MTLDevice_newBuffer with caller memory only: the memory is the
+   * application's own (D3D12 OpenExistingHeapFromAddress) and may be write-watched,
+   * i.e. read-only until the CPU writes a page. Metal takes a no-copy buffer over
+   * such pages but the GPU's writes are lost, so winemetal gives Metal a read-write
+   * alias of the same pages instead. Never passed on to Metal. */
+  WMTResourceMadeiraAliasCallerMemory = 1ull << 40,
 };
 
 #ifdef DXMT_IOS
@@ -835,7 +841,9 @@ struct WMTMeshRenderPipelineInfo {
   struct WMTConstMemoryPointer binary_archives_for_lookup;
   uint8_t num_binary_archives_for_lookup;
   bool fail_on_binary_archive_miss;
-  uint8_t padding[6];
+  uint16_t max_threads_per_mesh_tg;    /* 0 = unset; MS numthreads product (e.g. 128) */
+  uint16_t max_threads_per_object_tg;  /* 0 = unset; AS numthreads product */
+  uint16_t required_mesh_tg_x;         /* 0 = unset; iOS 26+ requiredThreadsPerMeshThreadgroup = (x, 1, 1) */
 };
 
 WINEMETAL_API obj_handle_t
@@ -1996,6 +2004,110 @@ struct madeira_ctl_args {
   char name[160];
 };
 WINEMETAL_API void MadeiraCtl(struct madeira_ctl_args *args);
+
+/* iOS-Madeira: D3D12 tiled buffers (CreateReservedResource + UpdateTileMappings) on Metal 4
+ * placement-sparse buffers (iOS 26+), through MadeiraCtl:
+ *   op 30: ptr = device; ret = 1 when the device supports placement sparse.
+ *   op 31: ptr = struct madeira_sparse_buffer: a Private placement-sparse buffer of 64 KB pages.
+ *   op 32: ptr = struct madeira_sparse_heap: a Private placement heap such pages map onto.
+ *   op 33: ptr = struct madeira_sparse_map: map / unmap pages on the device's MTL4CommandQueue;
+ *          returns once Metal has done it (ret 1), so later work sees the new mappings.
+ * None of them in remote mode. */
+struct madeira_sparse_buffer { uint64_t device, length, handle, gpu_address; };
+/* shared = 1 (2026-11-25, UMA zero copy): a Shared heap, and cpu = the CPU address of its pages
+ * (a buffer over the whole heap, cpu_buffer) -- the pages madeira_uma_alias maps at a title address */
+struct madeira_sparse_heap { uint64_t device, size, handle, shared, cpu, cpu_buffer; };
+struct madeira_sparse_op { uint32_t map, reserved; uint64_t buffer_page, pages, heap_page; };
+struct madeira_sparse_map { uint64_t device, buffer, heap, ops, count; };
+/* 2026-11-25, D3D12 tiled TEXTURES (tier 2) on Metal 4 placement-sparse textures:
+ *   op 37: ptr = struct madeira_sparse_texture: info = a struct WMTTextureInfo * (as for
+ *          MTLDevice_newTexture; gpu_resource_id filled in); a Private placement-sparse texture of
+ *          64 KB tiles, its tile shape in texels, its first mip in the packed tail and the tail's
+ *          bytes (per slice).
+ *   op 38: ptr = struct madeira_sparse_tex_map: map / unmap tile regions (in tiles) on the same
+ *          MTL4CommandQueue as op 33; returns once Metal has done it (ret 1). The heap must be an
+ *          op 32 heap made with shared = 0. */
+struct madeira_sparse_texture { uint64_t device, info, handle; uint32_t tile_w, tile_h, tile_d, first_mip_in_tail; uint64_t tail_bytes; };
+struct madeira_sparse_tex_op { uint32_t map, level, slice, reserved; uint32_t x, y, z, w, h, d; uint64_t heap_tile; };
+struct madeira_sparse_tex_map { uint64_t device, texture, heap, ops, count; };
+/* op 34: ptr = struct madeira_alias: a read-write alias of the caller's [addr, addr + len)
+ *        (the same pages, its own protections), for no-copy buffers over memory the
+ *        application may keep read-only (write watch) or only partly committed; op 35 frees one. */
+struct madeira_alias { uint64_t addr, len, alias; };
+/* op 36 (2026-11-25, UMA zero copy): ptr = struct madeira_uma_alias. flags 0: [dst, dst + len) of a
+ * Windows view shows the pages at src (a Shared sparse heap's cpu + offset); 1: the same, what dst
+ * holds copied into src first; 2: dst goes back to decommitted reserved memory (src unused);
+ * 6 (2026-12-02): dst goes back to CPU memory keeping what it shows (ios_uma_unalias_keep: the
+ * swap file, committed, write-watched again).
+ * Done by ntdll (ios_uma_alias / ios_uma_unalias), which keeps its views and the swap tier in step.
+ * status: 0 done, < 0 refused (ret = 1 only when done). */
+struct madeira_uma_alias { uint64_t dst, src, len, flags; int64_t status; };
+/* op 40 (2026-12-05): ptr = struct madeira_stall_probe. A batch has stayed committed (or scheduled) for 5 s
+ * with no Metal error: a 4 KB fill on a NEW queue, then on a new queue with the device's residency set
+ * attached, each waited for up to timeout_ms (status 4 = completed), and the set's size. Tells a stuck
+ * GPU, a residency set the GPU cannot take, and a dependency of that one batch apart. */
+struct madeira_stall_probe { uint64_t device, resset, timeout_ms; int64_t a_status, b_status, a_ms, b_ms, rs_bytes, rs_count, dev_alloc; };
+/* DXR Tier 1.1 inline RayQuery (MTLAccelerationStructure) via MadeiraCtl:
+ *   op 41: ptr = struct madeira_rt_prebuild (is_tlas=2 probes supportsRaytracing only)
+ *   op 42: ptr = struct madeira_rt_new_as (allocates MTLAccelerationStructure, returns handle + gpuResourceID)
+ *   op 43: ptr = struct madeira_rt_build (converts TLAS instances if TLAS, builds/refits AS, writes 8B/64B GPU header + optional COMPACTED_SIZE)
+ *   op 44: ptr = struct madeira_rt_copy (CLONE or COMPACT AS, writes updated 8B/64B GPU header)
+ *   op 45: ptr = struct madeira_rt_postbuild (EmitRaytracingAccelerationStructurePostbuildInfo COMPACTED_SIZE) */
+struct madeira_rt_tri_geom {
+  uint64_t vertex_buf, vertex_off, vertex_stride;
+  uint32_t vertex_format, vertex_count;
+  uint64_t index_buf, index_off;
+  uint32_t index_format, index_count;
+  uint64_t transform_buf, transform_off;
+  uint32_t flags, pad;
+};
+struct madeira_rt_prebuild {
+  uint64_t device;
+  uint32_t is_tlas, build_flags, num_descs, pad;
+  uint64_t geoms_ptr;
+  uint64_t result_bytes, scratch_bytes, update_bytes;
+  uint32_t supported, pad2;
+};
+struct madeira_rt_new_as {
+  uint64_t device, size;
+  uint64_t as_out, gpu_res_id, alloc_size;
+};
+struct madeira_rt_build {
+  uint64_t device, cb, fence;
+  uint64_t dst_as, dst_as_res_id, src_as;
+  uint64_t dst_buf, dst_buf_off;
+  uint64_t scratch_buf, scratch_off, scratch_avail;
+  uint64_t inst_buf, inst_off;
+  uint64_t conv_buf, conv_off, conv_gpu_addr;
+  uint64_t geoms_ptr;
+  uint32_t is_tlas, build_flags, num_descs, is_update;
+  uint64_t post_buf, post_off;
+  uint64_t post_shadow, post_shadow_off;
+};
+struct madeira_rt_copy {
+  uint64_t device, cb, fence;
+  uint64_t dst_as, dst_as_res_id, src_as;
+  uint64_t dst_buf, dst_buf_off;
+  uint32_t is_tlas, mode;
+  uint64_t contrib_va;
+};
+struct madeira_rt_postbuild {
+  uint64_t cb, fence;
+  uint64_t src_as;
+  uint64_t post_buf, post_off;
+  uint64_t post_shadow, post_shadow_off;
+};
+/* op 46 (2026-12-10, larp28): pack MS+PS AIR mesh_vertex_data varyings so
+ * >32768 B mesh shaders fit within Apple Silicon's 32 KB mesh output limit. */
+struct madeira_mesh_pack_args {
+  uint64_t ms_in, ms_in_len;
+  uint64_t ps_in, ps_in_len;
+  uint64_t ms_out, ms_out_cap, ms_out_len;
+  uint64_t ps_out, ps_out_cap, ps_out_len;
+  int32_t  status; /* 1 = packed & copied; 2 = buffer too small (out_len set); 0 = no-op; -1 = error */
+  int32_t  pad;
+  char     note[256];
+};
 WINEMETAL_API void MTLCommandQueue_addResidencySet(obj_handle_t queue, obj_handle_t set);
 
 /* ml927 (slot 133): a geometry-shader pipeline through the Metal Shader

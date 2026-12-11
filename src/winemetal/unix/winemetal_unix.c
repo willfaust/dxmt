@@ -716,9 +716,31 @@ madeira_cpu_cache_mode(MTLResourceOptions options) {
   return keep ? options : (options & ~(MTLResourceOptions)MTLResourceCPUCacheModeMask);
 }
 
+/* 2026-12-05 gpu-owner (app/Madeira/DonorPool.m, madeira.cfg gpu-owner = 1): the VM accounting of a
+ * large Metal allocation goes to a MadeiraMemoryHost extension (-[MTLResource setOwnerWithIdentity:],
+ * iOS 17.4); the app retires that extension once it holds gpu-owner-rotate-mb, and memory owned by an
+ * exited task is billed to nobody. The app function is looked up once; absent, or the switch off,
+ * nothing happens. */
+static void wmt_gpu_owner(id obj, uint64_t bytes) {
+  static _Atomic(int (*)(void *, unsigned long long)) give;
+  static atomic_int looked;
+  int (*fn)(void *, unsigned long long);
+  if (!obj || bytes < (4ull << 20)) return;
+  if (!atomic_load_explicit(&looked, memory_order_acquire)) {
+    atomic_store(&give, (int (*)(void *, unsigned long long))dlsym(RTLD_DEFAULT, "madeira_gpu_owner_give"));
+    atomic_store_explicit(&looked, 1, memory_order_release);
+  }
+  fn = atomic_load(&give);
+  if (fn) fn((void *)obj, (unsigned long long)bytes);
+}
+
 static NTSTATUS
 _MTLDevice_newBuffer(void *obj) {
   struct unixcall_mtldevice_newbuffer *params = obj;
+  /* WMTResourceMadeiraAliasCallerMemory is winemetal's own request, not a Metal option */
+  const int alias_caller = ((struct WMTBufferInfo *)params->info.ptr)->memory.ptr &&
+                           (((struct WMTBufferInfo *)params->info.ptr)->options & WMTResourceMadeiraAliasCallerMemory);
+  ((struct WMTBufferInfo *)params->info.ptr)->options &= ~WMTResourceMadeiraAliasCallerMemory;
   if (wmtr_enabled()) {
     struct WMTBufferInfo *bi = params->info.ptr;
     uint8_t buf[sizeof(struct rm_wmt_info) + sizeof(struct WMTBufferInfo)];
@@ -828,13 +850,44 @@ _MTLDevice_newBuffer(void *obj) {
   struct WMTBufferInfo *info = params->info.ptr;
   id<MTLBuffer> buffer;
   if (info->memory.ptr) {
-    buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
+    void *storage = info->memory.ptr;
+    vm_address_t alias = 0;   /* vm_*: iOS hides mach_vm.h; on arm64 these are the same 64-bit calls */
+    if (alias_caller) {
+      /* The application's memory, perhaps write-watched (Wine keeps such pages
+       * read-only until the CPU writes them). Metal accepts a no-copy buffer over
+       * read-only pages, but the GPU's writes to them are silently lost (tested on
+       * macOS: blit fill reported complete, the CPU read the old bytes). A
+       * vm_remap alias shares the same pages and stays read-write, so the GPU
+       * reads and writes the application's memory while the CPU's own mapping keeps
+       * its protections and write watch. The alias goes with the buffer. */
+      vm_prot_t cur = 0, max = 0;
+      alias = (vm_address_t)((uintptr_t)storage + info->length);   /* a hint: above the source */
+      kern_return_t kr = vm_remap(mach_task_self(), &alias, (vm_size_t)info->length, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                  (vm_address_t)(uintptr_t)storage, FALSE, &cur, &max, VM_INHERIT_NONE);
+      if (kr == KERN_SUCCESS)
+        kr = vm_protect(mach_task_self(), alias, (vm_size_t)info->length, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+      static atomic_uint said;
+      if (atomic_fetch_add(&said, 1) < 16)
+        fprintf(stderr, "[winemetal] caller-memory buffer %p +%llu MB: %s (alias %#llx, kr %d, max prot %d)\n", storage,
+                (unsigned long long)(info->length >> 20), kr == KERN_SUCCESS ? "read-write alias" : "NO alias, Metal gets the pages as they are",
+                (unsigned long long)alias, kr, max);
+      if (kr == KERN_SUCCESS) storage = (void *)(uintptr_t)alias;
+      else {
+        if (alias) vm_deallocate(mach_task_self(), alias, (vm_size_t)info->length);
+        alias = 0;
+      }
+    }
+    buffer = [device newBufferWithBytesNoCopy:storage
                                        length:info->length
                                       options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)
-                                  deallocator:NULL];
+                                  deallocator:alias ? ^(void *p, NSUInteger n) {
+                                    vm_deallocate(mach_task_self(), (vm_address_t)(uintptr_t)p, (vm_size_t)n);
+                                  } : NULL];
+    if (!buffer && alias) vm_deallocate(mach_task_self(), alias, (vm_size_t)info->length);
   } else {
     buffer = [device newBufferWithLength:info->length options:madeira_cpu_cache_mode((MTLResourceOptions)info->options)];
     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+    wmt_gpu_owner(buffer, info->length);
   }
   params->ret = (obj_handle_t)buffer;
   info->gpu_address = [buffer gpuAddress];
@@ -1199,6 +1252,7 @@ _MTLDevice_newTexture(void *obj) {
 
   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
   params->ret = (obj_handle_t)ret;
+  if (ret) wmt_gpu_owner(ret, (uint64_t)[ret allocatedSize]);
   info->gpu_resource_id = [ret gpuResourceID]._impl;
   info->mach_port = 0;
 
@@ -1429,7 +1483,7 @@ _NSObject_description(void *obj) {
  * busy, or the add refused, it is created and queued as before. A full slot is
  * saved as a chunk on the queue. MADEIRA_PSO_ARCHIVE_INLINE=0 = the queue only. */
 #include <dirent.h>
-#define MADEIRA_ARCH_CHUNK 128
+#define MADEIRA_ARCH_CHUNK 10
 static char madeira_arch_dir[1024];
 static _Atomic int madeira_arch_named;           /* 0 none, 1 being written, 2 ready */
 static os_unfair_lock madeira_arch_lock = OS_UNFAIR_LOCK_INIT;
@@ -1442,7 +1496,7 @@ static uint64_t madeira_arch_last_add;
 static _Atomic unsigned long long madeira_arch_bytes, madeira_arch_cap;   /* all chunks; the cap */
 static _Atomic long madeira_arch_hits, madeira_arch_misses, madeira_arch_added, madeira_arch_add_failed;
 static _Atomic uint64_t madeira_arch_add_ns;
-#define MADEIRA_ARCH_SLOTS 4
+#define MADEIRA_ARCH_SLOTS 12
 static struct madeira_arch_slot {
   os_unfair_lock lock;
   id<MTLBinaryArchive> open;
@@ -1683,13 +1737,20 @@ static void madeira_arch_arm(void) {
 }
 
 /* A pipeline the saved chunks did not have, created: add its functions to the
- * open archive. kind 0 render, 1 compute. The descriptor is copied (the copy
- * holds the functions); its lookup list is cleared. */
+ * open archive. kind 0 render, 1 compute, 2 mesh. The descriptor is copied (the
+ * copy holds the functions); its lookup list is cleared. */
 static void madeira_arch_add(id descriptor, int kind) {
   id copy;
   if (madeira_arch_full()) return;
   copy = [descriptor copy];
-  [copy setBinaryArchives:nil];
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+  if (kind != 2)
+    [copy setBinaryArchives:nil];
+  else if (@available(macOS 15, iOS 18, *))
+    [(MTLMeshRenderPipelineDescriptor *)copy setBinaryArchives:nil];
+#else
+  if (kind != 2) [copy setBinaryArchives:nil];
+#endif
   atomic_fetch_add_explicit(&madeira_arch_misses, 1, memory_order_relaxed);
   dispatch_async(madeira_arch_q, ^{
     @autoreleasepool {
@@ -1702,15 +1763,23 @@ static void madeira_arch_add(id descriptor, int kind) {
         [desc release];
         err = nil;
       }
-      if (madeira_arch_open)
-        ok = kind ? [madeira_arch_open addComputePipelineFunctionsWithDescriptor:copy error:&err]
-                  : [madeira_arch_open addRenderPipelineFunctionsWithDescriptor:copy error:&err];
+      if (madeira_arch_open) {
+        if (kind == 1)
+          ok = [madeira_arch_open addComputePipelineFunctionsWithDescriptor:copy error:&err];
+        else if (kind == 2) {
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+          if (@available(macOS 15, iOS 18, *))
+            ok = [madeira_arch_open addMeshRenderPipelineFunctionsWithDescriptor:copy error:&err];
+#endif
+        } else
+          ok = [madeira_arch_open addRenderPipelineFunctionsWithDescriptor:copy error:&err];
+      }
       [copy release];
       madeira_arch_last_add = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
       if (ok && !err) {
         atomic_fetch_add_explicit(&madeira_arch_added, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&madeira_arch_add_ns, madeira_arch_last_add - t0, memory_order_relaxed);
-        if (++madeira_arch_open_n >= MADEIRA_ARCH_CHUNK) madeira_arch_save();
+        if (++madeira_arch_open_n >= MADEIRA_ARCH_CHUNK || (madeira_arch_last_add - t0) >= 3000000000ull) madeira_arch_save();
       } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
         fprintf(stderr, "[pso-archive] an add failed: %s\n",
                 err ? [[err localizedDescription] UTF8String] : "no open archive");
@@ -1723,13 +1792,13 @@ static void madeira_arch_add(id descriptor, int kind) {
 /* A pipeline the saved chunks did not have: compiled once by an add to a slot's
  * archive and created from it; the pipeline (retained), or 0 with *err untouched
  * when no slot was free or the add refused it (the caller creates and queues it).
- * kind 0 render, 1 compute. */
+ * kind 0 render, 1 compute, 2 mesh. */
 static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int kind, MTLPipelineOption options,
                                         NSError **err) {
   struct madeira_arch_slot *s = NULL;
   obj_handle_t pso = 0;
   NSError *e = nil;
-  BOOL ok;
+  BOOL ok = NO;
   uint64_t t0, t1, t2;
   if (!madeira_arch_inline_on() || !madeira_arch_q || madeira_arch_full()) return 0;
   for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS && !s; i++)
@@ -1742,16 +1811,39 @@ static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int
     e = nil;
   }
   t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  ok = s->open && (kind ? [s->open addComputePipelineFunctionsWithDescriptor:descriptor error:&e]
-                        : [s->open addRenderPipelineFunctionsWithDescriptor:descriptor error:&e]);
+  if (s->open) {
+    if (kind == 1)
+      ok = [s->open addComputePipelineFunctionsWithDescriptor:descriptor error:&e];
+    else if (kind == 2) {
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+      if (@available(macOS 15, iOS 18, *))
+        ok = [s->open addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&e];
+#endif
+    } else
+      ok = [s->open addRenderPipelineFunctionsWithDescriptor:descriptor error:&e];
+  }
   t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   if (ok && !e) {
-    [descriptor setBinaryArchives:@[ s->open ]];
-    pso = kind ? (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options
-                                                                  reflection:nil error:err]
-               : (obj_handle_t)[device newRenderPipelineStateWithDescriptor:descriptor options:options
-                                                                 reflection:nil error:err];
-    [descriptor setBinaryArchives:nil];
+    if (kind == 1) {
+      [descriptor setBinaryArchives:@[ s->open ]];
+      pso = (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options
+                                                             reflection:nil error:err];
+      [descriptor setBinaryArchives:nil];
+    } else if (kind == 2) {
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+      if (@available(macOS 15, iOS 18, *)) {
+        [(MTLMeshRenderPipelineDescriptor *)descriptor setBinaryArchives:@[ s->open ]];
+        pso = (obj_handle_t)[device newRenderPipelineStateWithMeshDescriptor:descriptor options:options
+                                                                  reflection:nil error:err];
+        [(MTLMeshRenderPipelineDescriptor *)descriptor setBinaryArchives:nil];
+      }
+#endif
+    } else {
+      [descriptor setBinaryArchives:@[ s->open ]];
+      pso = (obj_handle_t)[device newRenderPipelineStateWithDescriptor:descriptor options:options
+                                                            reflection:nil error:err];
+      [descriptor setBinaryArchives:nil];
+    }
     t2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     s->last = t2;
     if (pso) {
@@ -1761,15 +1853,21 @@ static obj_handle_t madeira_arch_create(id<MTLDevice> device, id descriptor, int
       atomic_fetch_add_explicit(&madeira_arch_inline_create_ns, t2 - t1, memory_order_relaxed);
       if (t2 - t1 > 20000000ull)   /* not taken from the archive: compiled again */
         atomic_fetch_add_explicit(&madeira_arch_inline_slow, 1, memory_order_relaxed);
-      if (++s->n >= MADEIRA_ARCH_CHUNK) {
+      if (++s->n >= MADEIRA_ARCH_CHUNK || (t1 - t0) >= 3000000000ull) {
         madeira_arch_save_handed(s->open, s->n);   /* the queue takes the reference */
         s->open = nil;
         s->n = 0;
       }
     }
-  } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
-    fprintf(stderr, "[pso-archive] an inline add failed: %s\n",
-            e ? [[e localizedDescription] UTF8String] : "no open archive");
+  } else {
+    if (e && ([e code] == 2 || [[e localizedDescription] containsString:@"XPC_ERROR"])) {
+      /* Propagate XPC/AGX compiler crashes to the caller so it does not immediately
+       * re-crash MTLCompilerService a second time on the fallback path. */
+      if (err) *err = e;
+    } else if (atomic_fetch_add_explicit(&madeira_arch_add_failed, 1, memory_order_relaxed) < 3) {
+      fprintf(stderr, "[pso-archive] an inline add failed: %s\n",
+              e ? [[e localizedDescription] UTF8String] : "no open archive");
+    }
   }
   os_unfair_lock_unlock(&s->lock);
   if (pso) dispatch_async(madeira_arch_q, ^{ madeira_arch_arm(); });
@@ -1817,9 +1915,9 @@ _MTLDevice_newComputePipelineState(void *obj) {
     if (params->ret_pso) madeira_arch_note_hit();
     else err = NULL;
   }
-  if (!params->ret_pso && madeira_arch)
+  if (!params->ret_pso && madeira_arch && !info->fail_on_binary_archive_miss)
     params->ret_pso = madeira_arch_create(device, descriptor, 1, options, &err);
-  if (!params->ret_pso) {
+  if (!params->ret_pso && (!info->fail_on_binary_archive_miss || descriptor.binaryArchives)) {
     err = NULL;
     params->ret_pso =
         (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
@@ -2121,9 +2219,9 @@ _MTLDevice_newRenderPipelineState(void *obj) {
     if (params->ret_pso) madeira_arch_note_hit();
     else err = NULL;
   }
-  if (!params->ret_pso && madeira_arch)
+  if (!params->ret_pso && madeira_arch && !info->fail_on_binary_archive_miss)
     params->ret_pso = madeira_arch_create((id<MTLDevice>)params->device, descriptor, 0, options, &err);
-  if (!params->ret_pso) {
+  if (!params->ret_pso && (!info->fail_on_binary_archive_miss || descriptor.binaryArchives)) {
     err = NULL;
     params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
                                                                                                 options:options
@@ -2240,9 +2338,9 @@ _MTLDevice_newRenderPipelineStateVD(void *obj) {
     if (params->ret_pso) madeira_arch_note_hit();
     else err = NULL;
   }
-  if (!params->ret_pso && madeira_arch)
+  if (!params->ret_pso && madeira_arch && !info->fail_on_binary_archive_miss)
     params->ret_pso = madeira_arch_create((id<MTLDevice>)params->device, descriptor, 0, options, &err);
-  if (!params->ret_pso) {
+  if (!params->ret_pso && (!info->fail_on_binary_archive_miss || descriptor.binaryArchives)) {
     err = NULL;
     params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
                                                                                                 options:options
@@ -2368,30 +2466,71 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
 
   descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
-
-  MTLPipelineOption options = MTLPipelineOptionNone;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+  if (info->max_threads_per_mesh_tg)
+    descriptor.maxTotalThreadsPerMeshThreadgroup = info->max_threads_per_mesh_tg;
+  if (info->max_threads_per_object_tg && info->object_function)
+    descriptor.maxTotalThreadsPerObjectThreadgroup = info->max_threads_per_object_tg;
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 260000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 260000)
+  if (info->required_mesh_tg_x) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+      descriptor.requiredThreadsPerMeshThreadgroup = MTLSizeMake(info->required_mesh_tg_x, 1, 1);
+    }
   }
 #endif
-  if (!madeira_null_fs_fix((id<MTLDevice>)params->device, descriptor, "mesh")) {   /* madeira-bcd */
+
+  MTLPipelineOption options = MTLPipelineOptionNone;
+  id<MTLDevice> device = (id<MTLDevice>)params->device;
+  NSArray *madeira_arch = nil;
+  int has_caller_arch = 0;
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+  if (@available(macOS 15, iOS 18, *)) {
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr) {
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                      count:info->num_binary_archives_for_lookup];
+      has_caller_arch = 1;
+    }
+    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    if (!has_caller_arch) madeira_arch = madeira_arch_lookup(device);
+  }
+#endif
+  if (!madeira_null_fs_fix(device, descriptor, "mesh")) {   /* madeira-bcd */
+    [madeira_arch release];
     params->ret_pso = 0;
     params->ret_error = 0;
     [descriptor release];
     return STATUS_SUCCESS;
   }
   NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
+  params->ret_pso = 0;
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+  if (@available(macOS 15, iOS 18, *)) {
+    if (madeira_arch.count) {   /* pso-archive: the saved chunks first */
+      descriptor.binaryArchives = madeira_arch;
+      params->ret_pso = (obj_handle_t)[device
+          newRenderPipelineStateWithMeshDescriptor:descriptor
+                                           options:(MTLPipelineOption)(options | MTLPipelineOptionFailOnBinaryArchiveMiss)
+                                        reflection:nil
+                                             error:&err];
+      descriptor.binaryArchives = nil;
+      if (params->ret_pso) madeira_arch_note_hit();
+      else err = NULL;
+    }
+    if (!params->ret_pso && madeira_arch && !info->fail_on_binary_archive_miss)
+      params->ret_pso = madeira_arch_create(device, descriptor, 2, options, &err);
+  }
+#endif
+  if (!params->ret_pso && !err && (!info->fail_on_binary_archive_miss || has_caller_arch)) {
+    err = NULL;
+    params->ret_pso = (obj_handle_t)[device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                             options:options
+                                                                          reflection:nil
+                                                                               error:&err];
+    if (madeira_arch && params->ret_pso && !err) madeira_arch_add(descriptor, 2);
+  }
+  [madeira_arch release];
   params->ret_error = (obj_handle_t)err;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
+#if (__MAC_OS_X_VERSION_MAX_ALLOWED >= 150000) || (__IPHONE_OS_VERSION_MAX_ALLOWED >= 180000)
+  if (@available(macOS 15, iOS 18, *)) {
     if (!err && info->binary_archive_for_serialization) {
       [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
           addMeshRenderPipelineFunctionsWithDescriptor:descriptor
@@ -7349,6 +7488,412 @@ static uint32_t madeira_rp_store(const struct madeira_rp_store_req *r) {
   return 1;
 }
 
+/* 2026-11-25: UMA zero-copy probe (madeira.cfg env.MADEIRA_UMA_PROBE = 1), run once at the first
+ * placement-sparse buffer. Can a title's own memory BE the GPU's memory on this device? A Private
+ * placement-sparse buffer (one contiguous GPU range) maps pages of a Shared placement heap; the CPU
+ * reaches the heap through a buffer over it, and a mach_vm_remap of those pages at a fixed address
+ * stands in for the title's window. Checked on an M4 Max in
+ * madeira-d3d12/tests/offline/uma-alias (all yes; a heap the GPU uses is resident whole). Small
+ * sizes: it runs while a title boots. */
+static uint64_t madeira_uma_probe_fp(void) {
+  task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS ? vi.phys_footprint : 0;
+}
+
+/* ops 33 and 38: one MTL4CommandQueue for sparse mapping updates, made on first use (g_sparse_lock held) */
+static os_unfair_lock g_sparse_lock = OS_UNFAIR_LOCK_INIT;
+static id g_sparse_q4;
+static id g_sparse_ev;
+static uint64_t g_sparse_value;
+static BOOL sparse_queue(id<MTLDevice> dev) API_AVAILABLE(ios(26.0), macos(26.0)) {
+  if (!g_sparse_q4) {
+    g_sparse_q4 = [dev newMTL4CommandQueue];
+    g_sparse_ev = [dev newSharedEvent];
+    fprintf(stderr, "[winemetal] sparse mappings: MTL4CommandQueue %s\n", g_sparse_q4 && g_sparse_ev ? "made" : "NOT made");
+  }
+  return g_sparse_q4 && g_sparse_ev;
+}
+
+static void madeira_uma_probe(id<MTLDevice> dev) API_AVAILABLE(ios(26.0), macos(26.0)) {
+  const NSUInteger T = 65536;
+  int bad = 0;
+  NSError *err = nil;
+  MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+  hd.type = MTLHeapTypePlacement; hd.size = 64 * T; hd.storageMode = MTLStorageModeShared;
+  hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+  id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+  id<MTLBuffer> sb = [dev newBufferWithLength:256 * T options:MTLResourceStorageModePrivate placementSparsePageSize:MTLSparsePageSize64];
+  id<MTLBuffer> hb = h ? [h newBufferWithLength:64 * T options:MTLResourceStorageModeShared offset:0] : nil;
+  uint8_t *cpu = hb ? (uint8_t *)[hb contents] : NULL;
+  fprintf(stderr, "[uma-probe] 1. Shared placement heap %s, Private sparse buffer %s, CPU view of the heap %p\n",
+          h ? "made" : "REFUSED", sb ? "made" : "REFUSED", (void *)cpu);
+  if (!h || !sb || !cpu) { [hd release]; return; }
+  id<MTL4CommandQueue> q4 = [dev newMTL4CommandQueue];
+  id<MTLSharedEvent> ev = [dev newSharedEvent];
+  id<MTLCommandQueue> q = [dev newCommandQueue];
+  uint64_t v = 0;
+  for (int k = 0; k < 2; k++) {
+    MTL4UpdateSparseBufferMappingOperation op; memset(&op, 0, sizeof op);
+    op.mode = MTLSparseTextureMappingModeMap; op.bufferRange = NSMakeRange(k ? 9 : 5, 1); op.heapOffset = k ? 3 : 2;
+    [q4 updateBufferMappings:sb heap:h operations:&op count:1];
+    [q4 signalEvent:ev value:++v];
+    if (![ev waitUntilSignaledValue:v timeoutMS:2000]) bad = 1;
+  }
+  NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+    "kernel void k(device uint *sp [[buffer(0)]], device uint *out [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
+    "  out[id] = sp[(5u*65536u)/4u + id]; out[16 + id] = sp[(9u*65536u)/4u + id];\n"
+    "  if (id == 0) sp[(9u*65536u)/4u + 100u] = 0xC0FFEEu; }\n";
+  id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+  id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"k"] : nil;
+  id<MTLComputePipelineState> p = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+  id<MTLBuffer> out = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+  if (!p || !out) { fprintf(stderr, "[uma-probe] no compute pipeline (%s)\n", err ? err.localizedDescription.UTF8String : "?"); bad = 1; }
+  uint32_t *w2 = (uint32_t *)(cpu + 2 * T), *w3 = (uint32_t *)(cpu + 3 * T), *o = out ? (uint32_t *)[out contents] : NULL;
+  /* one pass of the kernel over the sparse buffer */
+#define UMA_PROBE_RUN() do { id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder]; \
+    [e setComputePipelineState:p]; [e setBuffer:sb offset:0 atIndex:0]; [e setBuffer:out offset:0 atIndex:1]; [e useHeap:h]; \
+    [e dispatchThreads:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(16,1,1)]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; \
+    if ([cb status] != MTLCommandBufferStatusCompleted) bad = 1; } while (0)
+  if (p && out) {
+    int ok = 1, i;
+    for (i = 0; i < 16; i++) { w2[i] = 0x1000 + i; w3[i] = 0x2000 + i; }
+    UMA_PROBE_RUN();
+    for (i = 0; i < 16; i++) if (o[i] != 0x1000u + i || o[16 + i] != 0x2000u + i) ok = 0;
+    fprintf(stderr, "[uma-probe] 2. GPU reads the CPU's heap writes: %s; CPU sees the GPU's write: %s\n", ok ? "yes" : "NO", w3[100] == 0xC0FFEE ? "yes" : "NO");
+    if (!ok || w3[100] != 0xC0FFEE) bad = 1;
+    /* the same pages at a FIXED address inside an anonymous reservation */
+    uint8_t *resv = mmap(NULL, 16 * T, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    vm_address_t at = (vm_address_t)(uintptr_t)(resv + 4 * T);
+    vm_prot_t cur = 0, max = 0;
+    kern_return_t kr = resv == MAP_FAILED ? KERN_FAILURE
+        : vm_remap(mach_task_self(), &at, 2 * T, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                        (vm_address_t)(uintptr_t)(cpu + 2 * T), FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr == KERN_SUCCESS) {
+      uint32_t *a2 = (uint32_t *)(uintptr_t)at, *a3 = (uint32_t *)(uintptr_t)(at + T);
+      int same = a2[0] == 0x1000 && a3[100] == 0xC0FFEE, ok4 = 1;
+      for (i = 0; i < 16; i++) { a2[i] = 0x3000 + i; a3[i] = 0x4000 + i; }
+      a3[100] = 0;
+      UMA_PROBE_RUN();
+      for (i = 0; i < 16; i++) if (o[i] != 0x3000u + i || o[16 + i] != 0x4000u + i) ok4 = 0;
+      fprintf(stderr, "[uma-probe] 3. fixed remap kr=0 cur=%d max=%d: alias shows the heap %s, GPU reads the alias's writes %s, alias sees the GPU's write %s\n",
+              cur, max, same ? "yes" : "NO", ok4 ? "yes" : "NO", a3[100] == 0xC0FFEE ? "yes" : "NO");
+      if (!same || !ok4 || a3[100] != 0xC0FFEE) bad = 1;
+    } else {
+      fprintf(stderr, "[uma-probe] 3. fixed remap of heap pages REFUSED: kr=%d\n", kr);
+      bad = 1;
+    }
+    if (resv != MAP_FAILED) munmap(resv, 16 * T);
+  }
+  /* footprint: a 64 MB heap touched, then aliased and touched; a 256 MB heap the GPU uses */
+  {
+    MTLHeapDescriptor *bd = [[MTLHeapDescriptor alloc] init];
+    bd.type = MTLHeapTypePlacement; bd.size = 1024 * T; bd.storageMode = MTLStorageModeShared;
+    bd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+    uint64_t f0 = madeira_uma_probe_fp();
+    id<MTLHeap> bh = [dev newHeapWithDescriptor:bd];
+    id<MTLBuffer> bb = bh ? [bh newBufferWithLength:1024 * T options:MTLResourceStorageModeShared offset:0] : nil;
+    uint8_t *bc = bb ? (uint8_t *)[bb contents] : NULL;
+    uint64_t f1 = madeira_uma_probe_fp(), f2 = f1, f3 = f1;
+    vm_address_t ba = 0; vm_prot_t cur = 0, max = 0; kern_return_t kr = KERN_FAILURE;
+    if (bc) {
+      size_t i;
+      for (i = 0; i < 1024 * T; i += 16384) bc[i] = 1;
+      f2 = madeira_uma_probe_fp();
+      kr = vm_remap(mach_task_self(), &ba, 1024 * T, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)(uintptr_t)bc, FALSE, &cur, &max, VM_INHERIT_NONE);
+      if (kr == KERN_SUCCESS) { for (i = 0; i < 1024 * T; i += 16384) ((volatile uint8_t *)(uintptr_t)ba)[i] = 2; }
+      f3 = madeira_uma_probe_fp();
+      if (kr == KERN_SUCCESS) vm_deallocate(mach_task_self(), ba, 1024 * T);
+    }
+    fprintf(stderr, "[uma-probe] 4. 64 MB Shared heap: made %+.0f MB, touched %+.0f MB, aliased (kr=%d) and touched %+.0f MB\n",
+            ((double)f1 - (double)f0) / 1048576.0, ((double)f2 - (double)f1) / 1048576.0, kr, ((double)f3 - (double)f2) / 1048576.0);
+    [bb release]; [bh release];
+    bd.size = 4096 * T;
+    f0 = madeira_uma_probe_fp();
+    bh = [dev newHeapWithDescriptor:bd];
+    if (bh && p && out) {
+      MTL4UpdateSparseBufferMappingOperation op; memset(&op, 0, sizeof op);
+      id<MTLBuffer> h2 = [bh newBufferWithLength:256 * T options:MTLResourceStorageModeShared offset:0];
+      size_t i;
+      if (h2) for (i = 0; i < 256 * T; i += 16384) ((uint8_t *)[h2 contents])[i] = 1;
+      f1 = madeira_uma_probe_fp();
+      op.mode = MTLSparseTextureMappingModeMap; op.bufferRange = NSMakeRange(5, 1); op.heapOffset = 2;
+      [q4 updateBufferMappings:sb heap:bh operations:&op count:1];
+      [q4 signalEvent:ev value:++v];
+      [ev waitUntilSignaledValue:v timeoutMS:2000];
+      { id<MTLHeap> keep = h; h = bh; UMA_PROBE_RUN(); h = keep; }
+      f2 = madeira_uma_probe_fp();
+      fprintf(stderr, "[uma-probe] 5. 256 MB Shared heap, 16 MB touched: %+.0f MB; after a GPU pass using it %+.0f MB more\n",
+              ((double)f1 - (double)f0) / 1048576.0, ((double)f2 - (double)f1) / 1048576.0);
+      [h2 release];
+    }
+    [bh release]; [bd release];
+  }
+#undef UMA_PROBE_RUN
+  fprintf(stderr, "[uma-probe] %s\n", bad ? "*** the zero-copy path FAILED on this device ***" : "the zero-copy path works on this device");
+  [p release]; [fn release]; [lib release]; [out release]; [q release]; [ev release]; [q4 release]; [hb release]; [sb release]; [h release]; [hd release];
+}
+
+/* ---- DXR Tier 1.1 inline RayQuery / MTLAccelerationStructure backend ----
+ * Supports PrebuildInfo (op 41), NewAS (op 42), Build/Refit BLAS & TLAS (op 43),
+ * Copy CLONE/COMPACT (op 44), and EmitPostbuildInfo (op 45).
+ * Uses MTLAccelerationStructureInstanceDescriptorTypeIndirect (iOS 17+) so GPU-written
+ * D3D12_RAYTRACING_INSTANCE_DESC buffers convert to Metal indirect descriptors entirely
+ * on the GPU by reading each BLAS's 8-byte gpuResourceID from its D3D12 buffer header. */
+static os_unfair_lock g_rt_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLDevice> g_rt_dev = nil;
+static id<MTLComputePipelineState> g_rt_pso_hdr = nil;
+static id<MTLComputePipelineState> g_rt_pso_inst = nil;
+static id<MTLBuffer> g_rt_dummy_vb = nil;
+static id<MTLBuffer> g_rt_scratch = nil;
+static uint64_t g_rt_scratch_len = 0;
+
+static const char *const g_rt_msl_src =
+  "#include <metal_stdlib>\n"
+  "using namespace metal;\n"
+  "struct MadRtHdrParams {\n"
+  "  uint64_t accel_id;\n"
+  "  uint64_t contrib_va;\n"
+  "  uint32_t is_tlas;\n"
+  "  uint32_t pad;\n"
+  "};\n"
+  "kernel void madeira_rt_write_header(\n"
+  "  constant MadRtHdrParams &p [[buffer(0)]],\n"
+  "  device uint64_t *dst [[buffer(1)]],\n"
+  "  uint tid [[thread_position_in_grid]])\n"
+  "{\n"
+  "  if (tid != 0) return;\n"
+  "  dst[0] = p.accel_id;\n"
+  "  if (p.is_tlas) {\n"
+  "    dst[1] = p.contrib_va;\n"
+  "    dst[2] = 0; dst[3] = 0; dst[4] = 0; dst[5] = 0;\n"
+  "    dst[6] = 0; dst[7] = 0;\n"
+  "  }\n"
+  "}\n"
+  "struct D3D12Inst {\n"
+  "  float m[12];\n"
+  "  uint32_t id_mask;\n"
+  "  uint32_t contrib_flags;\n"
+  "  const device uint64_t *accel_ptr;\n"
+  "};\n"
+  "struct MtlIndirectInst {\n"
+  "  packed_float3 c0;\n"
+  "  packed_float3 c1;\n"
+  "  packed_float3 c2;\n"
+  "  packed_float3 c3;\n"
+  "  uint32_t options;\n"
+  "  uint32_t mask;\n"
+  "  uint32_t ift_offset;\n"
+  "  uint32_t user_id;\n"
+  "  uint64_t accel_id;\n"
+  "};\n"
+  "struct MadRtConvParams {\n"
+  "  uint32_t count;\n"
+  "  uint32_t pad;\n"
+  "};\n"
+  "kernel void madeira_rt_convert_instances(\n"
+  "  constant MadRtConvParams &p [[buffer(0)]],\n"
+  "  const device D3D12Inst *src [[buffer(1)]],\n"
+  "  device MtlIndirectInst *dst [[buffer(2)]],\n"
+  "  device uint32_t *contrib [[buffer(3)]],\n"
+  "  uint tid [[thread_position_in_grid]])\n"
+  "{\n"
+  "  if (tid >= p.count) return;\n"
+  "  D3D12Inst s = src[tid];\n"
+  "  MtlIndirectInst o;\n"
+  "  o.c0 = packed_float3(s.m[0], s.m[4], s.m[8]);\n"
+  "  o.c1 = packed_float3(s.m[1], s.m[5], s.m[9]);\n"
+  "  o.c2 = packed_float3(s.m[2], s.m[6], s.m[10]);\n"
+  "  o.c3 = packed_float3(s.m[3], s.m[7], s.m[11]);\n"
+  "  uint32_t d3d_flags = (s.contrib_flags >> 24) & 0xFFu;\n"
+  "  o.options = d3d_flags & 0xFu;\n"
+  "  uint32_t mask = (s.id_mask >> 24) & 0xFFu;\n"
+  "  uint32_t c_idx = s.contrib_flags & 0xFFFFFFu;\n"
+  "  o.ift_offset = c_idx;\n"
+  "  o.user_id = s.id_mask & 0xFFFFFFu;\n"
+  "  uint64_t bid = (s.accel_ptr != nullptr) ? s.accel_ptr[0] : 0ull;\n"
+  "  o.accel_id = bid;\n"
+  "  o.mask = (bid != 0) ? mask : 0u;\n"
+  "  dst[tid] = o;\n"
+  "  contrib[tid] = c_idx;\n"
+  "}\n";
+
+static int madeira_rt_ensure_init(id<MTLDevice> dev) {
+  if (!dev) return 0;
+  os_unfair_lock_lock(&g_rt_lock);
+  if (g_rt_dev == dev && g_rt_pso_hdr && g_rt_pso_inst && g_rt_dummy_vb) {
+    os_unfair_lock_unlock(&g_rt_lock);
+    return 1;
+  }
+  @autoreleasepool {
+    NSError *err = nil;
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+    if (@available(iOS 16.0, macOS 13.0, *)) opts.languageVersion = MTLLanguageVersion3_0;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:g_rt_msl_src] options:opts error:&err];
+    [opts release];
+    if (!lib) {
+      fprintf(stderr, "[winemetal-rt] MSL compile failed: %s\n", err ? err.localizedDescription.UTF8String : "?");
+      os_unfair_lock_unlock(&g_rt_lock);
+      return 0;
+    }
+    id<MTLFunction> fhdr = [lib newFunctionWithName:@"madeira_rt_write_header"];
+    id<MTLFunction> finst = [lib newFunctionWithName:@"madeira_rt_convert_instances"];
+    id<MTLComputePipelineState> phdr = fhdr ? [dev newComputePipelineStateWithFunction:fhdr error:&err] : nil;
+    id<MTLComputePipelineState> pinst = finst ? [dev newComputePipelineStateWithFunction:finst error:&err] : nil;
+    if (fhdr) [fhdr release];
+    if (finst) [finst release];
+    [lib release];
+    if (!phdr || !pinst) {
+      fprintf(stderr, "[winemetal-rt] PSO create failed: %s\n", err ? err.localizedDescription.UTF8String : "?");
+      if (phdr) [phdr release];
+      if (pinst) [pinst release];
+      os_unfair_lock_unlock(&g_rt_lock);
+      return 0;
+    }
+    if (g_rt_pso_hdr) [g_rt_pso_hdr release];
+    if (g_rt_pso_inst) [g_rt_pso_inst release];
+    if (g_rt_dummy_vb) [g_rt_dummy_vb release];
+    if (g_rt_scratch) { [g_rt_scratch release]; g_rt_scratch = nil; g_rt_scratch_len = 0; }
+    g_rt_pso_hdr = phdr;
+    g_rt_pso_inst = pinst;
+    g_rt_dummy_vb = [dev newBufferWithLength:256 options:MTLResourceStorageModePrivate];
+    g_rt_dev = dev;
+    fprintf(stderr, "[winemetal-rt] DXR 1.1 Metal RT kernels ready (supportsRaytracing=%d)\n", (int)[dev supportsRaytracing]);
+  }
+  os_unfair_lock_unlock(&g_rt_lock);
+  return 1;
+}
+
+static id<MTLBuffer> madeira_rt_get_scratch(id<MTLDevice> dev, uint64_t need) {
+  if (need < 4096) need = 4096;
+  need = (need + 4095ull) & ~4095ull;
+  os_unfair_lock_lock(&g_rt_lock);
+  if (g_rt_dev != dev || !g_rt_scratch || g_rt_scratch_len < need) {
+    uint64_t alloc = g_rt_scratch_len ? g_rt_scratch_len * 2 : (4ull << 20);
+    if (alloc < need) alloc = need;
+    id<MTLBuffer> nb = [dev newBufferWithLength:(NSUInteger)alloc options:MTLResourceStorageModePrivate];
+    if (nb) {
+      if (g_rt_scratch) [g_rt_scratch release];
+      g_rt_scratch = nb;
+      g_rt_scratch_len = alloc;
+    }
+  }
+  id<MTLBuffer> ret = g_rt_scratch ? [g_rt_scratch retain] : nil;
+  os_unfair_lock_unlock(&g_rt_lock);
+  return ret;
+}
+
+static MTLAttributeFormat madeira_rt_vfmt(uint32_t dxgi) {
+  switch (dxgi) {
+  case 6:  return MTLAttributeFormatFloat3;             /* DXGI_FORMAT_R32G32B32_FLOAT */
+  case 2:  return MTLAttributeFormatFloat3;             /* DXGI_FORMAT_R32G32B32A32_FLOAT */
+  case 16: return MTLAttributeFormatFloat2;             /* DXGI_FORMAT_R32G32_FLOAT */
+  case 10: return MTLAttributeFormatHalf3;              /* DXGI_FORMAT_R16G16B16A16_FLOAT */
+  case 13: return MTLAttributeFormatShort3Normalized;   /* DXGI_FORMAT_R16G16B16A16_SNORM */
+  case 11: return MTLAttributeFormatUShort3Normalized;  /* DXGI_FORMAT_R16G16B16A16_UNORM */
+  case 34: return MTLAttributeFormatHalf2;              /* DXGI_FORMAT_R16G16_FLOAT */
+  case 37: return MTLAttributeFormatShort2Normalized;   /* DXGI_FORMAT_R16G16_SNORM */
+  case 35: return MTLAttributeFormatUShort2Normalized;  /* DXGI_FORMAT_R16G16_UNORM */
+  case 24: return MTLAttributeFormatUInt1010102Normalized; /* DXGI_FORMAT_R10G10B10A2_UNORM */
+  case 28: return MTLAttributeFormatUChar3Normalized;   /* DXGI_FORMAT_R8G8B8A8_UNORM */
+  case 31: return MTLAttributeFormatChar3Normalized;    /* DXGI_FORMAT_R8G8B8A8_SNORM */
+  case 49: return MTLAttributeFormatUChar2Normalized;   /* DXGI_FORMAT_R8G8_UNORM */
+  case 51: return MTLAttributeFormatChar2Normalized;    /* DXGI_FORMAT_R8G8_SNORM */
+  default: return MTLAttributeFormatFloat3;
+  }
+}
+
+static MTLAccelerationStructureUsage madeira_rt_usage(uint32_t d3d_flags) {
+  MTLAccelerationStructureUsage u = MTLAccelerationStructureUsageNone;
+  if (d3d_flags & 0x1u) u |= MTLAccelerationStructureUsageRefit;           /* ALLOW_UPDATE */
+  if (d3d_flags & 0x8u) u |= MTLAccelerationStructureUsagePreferFastBuild; /* PREFER_FAST_BUILD */
+  if (d3d_flags & 0x10u) {
+    if (@available(iOS 26.0, macOS 26.0, *)) u |= MTLAccelerationStructureUsageMinimizeMemory;
+  }
+  return u;
+}
+
+static MTLAccelerationStructureDescriptor *madeira_rt_make_desc(
+    uint32_t is_tlas, uint32_t build_flags, uint32_t num_descs,
+    const struct madeira_rt_tri_geom *geoms,
+    id<MTLBuffer> conv_buf, uint64_t conv_off, int is_prebuild) {
+  MTLAccelerationStructureUsage usage = madeira_rt_usage(build_flags);
+  if (is_tlas) {
+    MTLInstanceAccelerationStructureDescriptor *d = [MTLInstanceAccelerationStructureDescriptor descriptor];
+    d.usage = usage;
+    if (@available(iOS 17.0, macOS 14.0, *)) {
+      d.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+      d.instanceDescriptorStride = sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+    }
+    d.instanceCount = num_descs;
+    if (!is_prebuild && num_descs > 0 && conv_buf) {
+      d.instanceDescriptorBuffer = conv_buf;
+      d.instanceDescriptorBufferOffset = (NSUInteger)conv_off;
+    } else if (!is_prebuild && num_descs == 0 && g_rt_dummy_vb) {
+      d.instanceDescriptorBuffer = g_rt_dummy_vb;
+      d.instanceDescriptorBufferOffset = 0;
+    }
+    return d;
+  } else {
+    MTLPrimitiveAccelerationStructureDescriptor *d = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+    d.usage = usage;
+    NSMutableArray<MTLAccelerationStructureGeometryDescriptor *> *arr = [NSMutableArray arrayWithCapacity:num_descs];
+    for (uint32_t i = 0; i < num_descs; i++) {
+      const struct madeira_rt_tri_geom *g = &geoms[i];
+      MTLAccelerationStructureTriangleGeometryDescriptor *gd = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+      gd.opaque = (g->flags & 1u) != 0;
+      gd.allowDuplicateIntersectionFunctionInvocation = (g->flags & 2u) == 0;
+      uint32_t tris = 0;
+      if (g->vertex_count > 0) {
+        if (g->index_format != 0) tris = g->index_count / 3;
+        else tris = g->vertex_count / 3;
+      }
+      gd.triangleCount = tris;
+      gd.vertexFormat = madeira_rt_vfmt(g->vertex_format);
+      gd.vertexStride = (NSUInteger)g->vertex_stride;
+      if (g->index_format == 57) gd.indexType = MTLIndexTypeUInt16;
+      else if (g->index_format == 42) gd.indexType = MTLIndexTypeUInt32;
+      if (!is_prebuild) {
+        if (tris > 0 && g->vertex_buf) {
+          gd.vertexBuffer = (id<MTLBuffer>)(uintptr_t)g->vertex_buf;
+          gd.vertexBufferOffset = (NSUInteger)g->vertex_off;
+          if (g->index_format != 0 && g->index_buf) {
+            gd.indexBuffer = (id<MTLBuffer>)(uintptr_t)g->index_buf;
+            gd.indexBufferOffset = (NSUInteger)g->index_off;
+          }
+          if (g->transform_buf) {
+            gd.transformationMatrixBuffer = (id<MTLBuffer>)(uintptr_t)g->transform_buf;
+            gd.transformationMatrixBufferOffset = (NSUInteger)g->transform_off;
+            if (@available(iOS 18.0, macOS 15.0, *))
+              gd.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
+          }
+        } else {
+          gd.triangleCount = 0;
+          gd.vertexBuffer = g_rt_dummy_vb;
+          gd.vertexBufferOffset = 0;
+          gd.vertexFormat = MTLAttributeFormatFloat3;
+          gd.vertexStride = 12;
+          gd.indexBuffer = nil;
+        }
+      } else {
+        if (gd.vertexStride == 0) gd.vertexStride = 12;
+      }
+      [arr addObject:gd];
+    }
+    d.geometryDescriptors = arr;
+    return d;
+  }
+}
+
+static void madeira_rt_encode_write_hdr(id<MTLComputeCommandEncoder> ce, id<MTLBuffer> dst_buf, uint64_t dst_off,
+                                        uint64_t accel_id, uint64_t contrib_va, uint32_t is_tlas) {
+  struct { uint64_t accel_id, contrib_va; uint32_t is_tlas, pad; } hp;
+  hp.accel_id = accel_id; hp.contrib_va = contrib_va; hp.is_tlas = is_tlas; hp.pad = 0;
+  [ce setComputePipelineState:g_rt_pso_hdr];
+  [ce setBytes:&hp length:sizeof(hp) atIndex:0];
+  [ce setBuffer:dst_buf offset:(NSUInteger)dst_off atIndex:1];
+  [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+}
+
 static NTSTATUS _madeira_ctl(void *args) {
   struct madeira_ctl_args *a = args;
   if (!a) return STATUS_SUCCESS;
@@ -7508,6 +8053,464 @@ static NTSTATUS _madeira_ctl(void *args) {
     if (!a->ptr || a->len < sizeof(struct madeira_rp_store_req) || wmtr_enabled()) break;
     a->ret = madeira_rp_store((const struct madeira_rp_store_req *)(uintptr_t)a->ptr);
     break;
+  case 30: {  /* D3D12 tiled buffers: does the device do placement sparse? (winemetal.h) */
+    id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)a->ptr;
+    if (!dev || wmtr_enabled()) break;
+    if (@available(iOS 26.0, macOS 26.0, *)) a->ret = [dev supportsPlacementSparse] ? 1u : 0u;
+    break;
+  }
+  case 31: {  /* a Private placement-sparse buffer of 64 KB pages */
+    struct madeira_sparse_buffer *sb = (void *)(uintptr_t)a->ptr;
+    if (!sb || !sb->device || wmtr_enabled()) break;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)sb->device;
+      id<MTLBuffer> b = [dev newBufferWithLength:sb->length
+                                         options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeTracked
+                         placementSparsePageSize:MTLSparsePageSize64];
+      if (!b) b = [dev newBufferWithLength:sb->length options:MTLResourceStorageModePrivate placementSparsePageSize:MTLSparsePageSize64];
+      if (b) { sb->handle = (uint64_t)(uintptr_t)b; sb->gpu_address = [b gpuAddress]; a->ret = 1; }
+      {
+        static atomic_uint probed;
+        const char *pe = getenv("MADEIRA_UMA_PROBE");
+        if (pe && *pe == '1' && atomic_fetch_add(&probed, 1) == 0) madeira_uma_probe(dev);
+      }
+      static atomic_uint said;
+      if (atomic_fetch_add(&said, 1) < 16 || !b)
+        fprintf(stderr, "[winemetal] sparse buffer %llu MB (64 KB pages): %s gpu 0x%llx\n", (unsigned long long)(sb->length >> 20),
+                b ? "OK" : "Metal REFUSED it", b ? (unsigned long long)[b gpuAddress] : 0ull);
+    }
+    break;
+  }
+  case 32: {  /* a Private placement heap that 64 KB sparse pages can map onto */
+    struct madeira_sparse_heap *sh = (void *)(uintptr_t)a->ptr;
+    if (!sh || !sh->device || wmtr_enabled()) break;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+      MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+      hd.type = MTLHeapTypePlacement;
+      hd.size = sh->size;
+      hd.storageMode = sh->shared ? MTLStorageModeShared : MTLStorageModePrivate;
+      hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
+      hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+      id<MTLHeap> h = [(id<MTLDevice>)(uintptr_t)sh->device newHeapWithDescriptor:hd];
+      if (!h) { hd.hazardTrackingMode = MTLHazardTrackingModeDefault; h = [(id<MTLDevice>)(uintptr_t)sh->device newHeapWithDescriptor:hd]; }
+      [hd release];
+      if (h && sh->shared) {   /* UMA zero copy: the CPU's view of the heap's pages */
+        id<MTLBuffer> cb = [h newBufferWithLength:(NSUInteger)sh->size options:MTLResourceStorageModeShared offset:0];
+        sh->cpu = cb ? (uint64_t)(uintptr_t)[cb contents] : 0;
+        sh->cpu_buffer = (uint64_t)(uintptr_t)cb;
+        if (!cb) { [h release]; h = nil; }
+      }
+      if (h) { sh->handle = (uint64_t)(uintptr_t)h; a->ret = 1; wmt_gpu_owner(h, sh->size); }
+    }
+    break;
+  }
+  case 37: {  /* a Private placement-sparse TEXTURE of 64 KB tiles (winemetal.h) */
+    struct madeira_sparse_texture *st = (void *)(uintptr_t)a->ptr;
+    if (!st || !st->device || !st->info || wmtr_enabled()) break;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)st->device;
+      struct WMTTextureInfo *info = (struct WMTTextureInfo *)(uintptr_t)st->info;
+      MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+      fill_texture_descriptor(desc, info);
+      desc.storageMode = MTLStorageModePrivate;
+      desc.placementSparsePageSize = MTLSparsePageSize64;
+      id<MTLTexture> t = [dev newTextureWithDescriptor:desc];
+      if (t) {
+        MTLSize ts = [dev sparseTileSizeWithTextureType:desc.textureType pixelFormat:desc.pixelFormat sampleCount:desc.sampleCount
+                                         sparsePageSize:MTLSparsePageSize64];
+        st->handle = (uint64_t)(uintptr_t)t;
+        info->gpu_resource_id = [t gpuResourceID]._impl;
+        info->mach_port = 0;
+        st->tile_w = (uint32_t)ts.width; st->tile_h = (uint32_t)ts.height; st->tile_d = (uint32_t)ts.depth;
+        st->first_mip_in_tail = (uint32_t)[t firstMipmapInTail];
+        st->tail_bytes = (uint64_t)[t tailSizeInBytes];
+        a->ret = 1;
+      }
+      static atomic_uint said;
+      if (atomic_fetch_add(&said, 1) < 16 || !t)
+        fprintf(stderr, "[winemetal] sparse texture %ux%ux%u format %u, %u mip(s): %s (tile %ux%ux%u, tail from mip %u, %llu bytes)\n",
+                info->width, info->height, info->depth, (unsigned)info->pixel_format, info->mipmap_level_count, t ? "OK" : "Metal REFUSED it",
+                st->tile_w, st->tile_h, st->tile_d, st->first_mip_in_tail, (unsigned long long)st->tail_bytes);
+      [desc release];
+    }
+    break;
+  }
+  case 38: {  /* map / unmap sparse TEXTURE tiles, done before it returns (winemetal.h) */
+    struct madeira_sparse_tex_map *m = (void *)(uintptr_t)a->ptr;
+    if (!m || !m->device || !m->texture || !m->ops || !m->count || wmtr_enabled()) break;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+      const struct madeira_sparse_tex_op *in = (const struct madeira_sparse_tex_op *)(uintptr_t)m->ops;
+      MTL4UpdateSparseTextureMappingOperation *ops = calloc((size_t)m->count, sizeof *ops);
+      BOOL done = NO;
+      uint64_t k;
+      if (!ops) break;
+      for (k = 0; k < m->count; k++) {
+        ops[k].mode = in[k].map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap;
+        ops[k].textureRegion = MTLRegionMake3D(in[k].x, in[k].y, in[k].z, in[k].w, in[k].h, in[k].d);
+        ops[k].textureLevel = in[k].level;
+        ops[k].textureSlice = in[k].slice;
+        ops[k].heapOffset = (NSUInteger)in[k].heap_tile;
+      }
+      static atomic_uint said38;
+      unsigned said = atomic_fetch_add(&said38, 1);
+      if (said < 32) fprintf(stderr, "[winemetal] op38 #%u: %llu op(s), texture %p heap %p (waiting for the lock)\n", said, (unsigned long long)m->count,
+                             (void *)(uintptr_t)m->texture, (void *)(uintptr_t)m->heap);
+      os_unfair_lock_lock(&g_sparse_lock);
+      if (sparse_queue((id<MTLDevice>)(uintptr_t)m->device)) {
+        uint64_t v = ++g_sparse_value;
+        [g_sparse_q4 updateTextureMappings:(id<MTLTexture>)(uintptr_t)m->texture heap:(id<MTLHeap>)(uintptr_t)m->heap operations:ops count:(NSUInteger)m->count];
+        if (said < 32) fprintf(stderr, "[winemetal] op38 #%u: updateTextureMappings returned\n", said);
+        [g_sparse_q4 signalEvent:g_sparse_ev value:v];
+        done = [g_sparse_ev waitUntilSignaledValue:v timeoutMS:2000];
+        if (said < 32) fprintf(stderr, "[winemetal] op38 #%u: %s\n", said, done ? "done" : "TIMED OUT");
+      }
+      os_unfair_lock_unlock(&g_sparse_lock);
+      free(ops);
+      a->ret = done ? 1u : 0u;
+      if (!done) fprintf(stderr, "[winemetal] sparse texture mappings: %llu operation(s) did NOT complete\n", (unsigned long long)m->count);
+    }
+    break;
+  }
+  case 33: {  /* map / unmap sparse pages, done before it returns */
+    struct madeira_sparse_map *m = (void *)(uintptr_t)a->ptr;
+    if (!m || !m->device || !m->buffer || !m->ops || !m->count || wmtr_enabled()) break;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+      const struct madeira_sparse_op *in = (const struct madeira_sparse_op *)(uintptr_t)m->ops;
+      MTL4UpdateSparseBufferMappingOperation *ops = calloc((size_t)m->count, sizeof *ops);
+      BOOL done = NO;
+      uint64_t k;
+      if (!ops) break;
+      for (k = 0; k < m->count; k++) {
+        ops[k].mode = in[k].map ? MTLSparseTextureMappingModeMap : MTLSparseTextureMappingModeUnmap;
+        ops[k].bufferRange = NSMakeRange((NSUInteger)in[k].buffer_page, (NSUInteger)in[k].pages);
+        ops[k].heapOffset = (NSUInteger)in[k].heap_page;
+      }
+      os_unfair_lock_lock(&g_sparse_lock);
+      if (sparse_queue((id<MTLDevice>)(uintptr_t)m->device)) {
+        uint64_t v = ++g_sparse_value;
+        [g_sparse_q4 updateBufferMappings:(id<MTLBuffer>)(uintptr_t)m->buffer heap:(id<MTLHeap>)(uintptr_t)m->heap operations:ops count:(NSUInteger)m->count];
+        [g_sparse_q4 signalEvent:g_sparse_ev value:v];
+        done = [g_sparse_ev waitUntilSignaledValue:v timeoutMS:2000];
+      }
+      os_unfair_lock_unlock(&g_sparse_lock);
+      free(ops);
+      a->ret = done ? 1u : 0u;
+      if (!done) fprintf(stderr, "[winemetal] sparse mappings: %llu operation(s) did NOT complete\n", (unsigned long long)m->count);
+    }
+    break;
+  }
+  case 36: {  /* UMA zero copy: a title address range shows a GPU heap's pages (winemetal.h) */
+    struct madeira_uma_alias *ua = (void *)(uintptr_t)a->ptr;
+    static int (*alias_fn)(void *, void *, size_t, int);
+    static int (*unalias_fn)(void *, size_t);
+    static int (*unalias_keep_fn)(void *, size_t);
+    static int looked;
+    if (!ua || wmtr_enabled()) break;
+    if (!looked) {
+      alias_fn = (int (*)(void *, void *, size_t, int))dlsym(RTLD_DEFAULT, "ios_uma_alias");
+      unalias_fn = (int (*)(void *, size_t))dlsym(RTLD_DEFAULT, "ios_uma_unalias");
+      unalias_keep_fn = (int (*)(void *, size_t))dlsym(RTLD_DEFAULT, "ios_uma_unalias_keep");
+      looked = 1;
+      fprintf(stderr, "[winemetal] UMA zero copy: ntdll's alias %s, unalias %s, unalias keeping the bytes %s\n", alias_fn ? "found" : "MISSING",
+              unalias_fn ? "found" : "MISSING", unalias_keep_fn ? "found" : "MISSING");
+    }
+    if ((ua->flags & 6) == 6) ua->status = unalias_keep_fn ? unalias_keep_fn((void *)(uintptr_t)ua->dst, (size_t)ua->len) : -100;
+    else if (ua->flags & 2) ua->status = unalias_fn ? unalias_fn((void *)(uintptr_t)ua->dst, (size_t)ua->len) : -100;
+    else ua->status = alias_fn ? alias_fn((void *)(uintptr_t)ua->dst, (void *)(uintptr_t)ua->src, (size_t)ua->len, (int)(ua->flags & 1)) : -100;
+    a->ret = ua->status == 0;
+    break;
+  }
+  case 40: {  /* 2026-12-05 stall probe (winemetal.h) */
+    struct madeira_stall_probe *sp = (void *)(uintptr_t)a->ptr;
+    if (!sp || !sp->device || wmtr_enabled()) break;
+    @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)sp->device;
+      id<MTLResidencySet> rs = (id<MTLResidencySet>)(uintptr_t)sp->resset;
+      uint64_t tmo = sp->timeout_ms ? sp->timeout_ms : 2000;
+      id<MTLBuffer> tiny = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+      sp->dev_alloc = (int64_t)[dev currentAllocatedSize];
+      if (rs) { sp->rs_bytes = (int64_t)[rs allocatedSize]; sp->rs_count = (int64_t)[rs allocationCount]; }
+      for (int k = 0; k < 2 && tiny; k++) {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        if (!q) break;
+        if (k == 1 && rs) [q addResidencySet:rs];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        [e fillBuffer:tiny range:NSMakeRange(0, 4096) value:(uint8_t)(k + 1)];
+        [e endEncoding];
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), ms = 0;
+        [cb commit];
+        while (cb.status < MTLCommandBufferStatusCompleted && ms < tmo) {
+          usleep(5000);
+          ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000;
+        }
+        if (k == 0) { sp->a_status = (int64_t)cb.status; sp->a_ms = (int64_t)ms; }
+        else { sp->b_status = (int64_t)cb.status; sp->b_ms = (int64_t)ms; }
+        if (k == 1 && rs) [q removeResidencySet:rs];
+        [q release];
+      }
+      [tiny release];
+    }
+    a->ret = 1;
+    break;
+  }
+  case 41: {  /* DXR 1.1 PrebuildInfo / supportsRaytracing probe */
+    struct madeira_rt_prebuild *p = (void *)(uintptr_t)a->ptr;
+    if (!p || !p->device || wmtr_enabled()) break;
+    @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)p->device;
+      p->supported = [dev supportsRaytracing] ? 1u : 0u;
+      if (p->is_tlas == 2u) { a->ret = p->supported; break; }
+      if (!p->supported) break;
+      MTLAccelerationStructureDescriptor *desc = madeira_rt_make_desc(
+          p->is_tlas, p->build_flags, p->num_descs,
+          (const struct madeira_rt_tri_geom *)(uintptr_t)p->geoms_ptr, nil, 0, 1);
+      if (!desc) break;
+      MTLAccelerationStructureSizes sz = [dev accelerationStructureSizesWithDescriptor:desc];
+      p->result_bytes = ((uint64_t)sz.accelerationStructureSize + 255ull) & ~255ull;
+      if (p->result_bytes < 256ull) p->result_bytes = 256ull;
+      p->scratch_bytes = ((uint64_t)sz.buildScratchBufferSize + 255ull) & ~255ull;
+      if (p->scratch_bytes < 256ull) p->scratch_bytes = 256ull;
+      p->update_bytes = ((uint64_t)sz.refitScratchBufferSize + 255ull) & ~255ull;
+      if (p->update_bytes < 256ull) p->update_bytes = 256ull;
+      a->ret = 1;
+    }
+    break;
+  }
+  case 42: {  /* DXR 1.1 allocate MTLAccelerationStructure */
+    struct madeira_rt_new_as *p = (void *)(uintptr_t)a->ptr;
+    if (!p || !p->device || !p->size || wmtr_enabled()) break;
+    @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)p->device;
+      uint64_t sz = (p->size + 255ull) & ~255ull;
+      if (sz < 256ull) sz = 256ull;
+      id<MTLAccelerationStructure> as = [dev newAccelerationStructureWithSize:(NSUInteger)sz];
+      if (!as) {
+        static atomic_uint fail_n;
+        if (atomic_fetch_add(&fail_n, 1) < 16)
+          fprintf(stderr, "[winemetal-rt] newAccelerationStructureWithSize(%llu) FAILED\n", (unsigned long long)sz);
+        break;
+      }
+      p->as_out = (uint64_t)(uintptr_t)as;
+      p->gpu_res_id = [as gpuResourceID]._impl;
+      p->alloc_size = (uint64_t)[as size];
+      a->ret = 1;
+    }
+    break;
+  }
+  case 43: {  /* DXR 1.1 Build / Refit BLAS or TLAS */
+    struct madeira_rt_build *p = (void *)(uintptr_t)a->ptr;
+    if (!p || !p->device || !p->cb || !p->dst_as || wmtr_enabled()) break;
+    @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)p->device;
+      id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)p->cb;
+      id<MTLFence> fence = p->fence ? (id<MTLFence>)(uintptr_t)p->fence : nil;
+      id<MTLAccelerationStructure> dst_as = (id<MTLAccelerationStructure>)(uintptr_t)p->dst_as;
+      id<MTLAccelerationStructure> src_as = p->src_as ? (id<MTLAccelerationStructure>)(uintptr_t)p->src_as : nil;
+      id<MTLBuffer> dst_buf = p->dst_buf ? (id<MTLBuffer>)(uintptr_t)p->dst_buf : nil;
+      id<MTLBuffer> conv_buf = p->conv_buf ? (id<MTLBuffer>)(uintptr_t)p->conv_buf : nil;
+      if (!madeira_rt_ensure_init(dev)) break;
+
+      uint64_t contrib_off = ((uint64_t)p->num_descs * 72ull + 15ull) & ~15ull;
+      uint64_t contrib_va = (p->is_tlas && p->num_descs > 0 && p->conv_gpu_addr) ? (p->conv_gpu_addr + contrib_off) : 0;
+
+      /* Step 1 (TLAS): convert D3D12_RAYTRACING_INSTANCE_DESC -> MTLIndirectAccelerationStructureInstanceDescriptor
+       * and write 64-byte IRRaytracingAccelerationStructureGPUHeader into dst_buf in one compute encoder. */
+      if (p->is_tlas && ((p->num_descs > 0 && p->inst_buf && conv_buf) || dst_buf)) {
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (!ce) break;
+        if (fence) [ce waitForFence:fence];
+        if (p->num_descs > 0 && p->inst_buf && conv_buf) {
+          struct { uint32_t count, pad; } cp = { p->num_descs, 0 };
+          NSUInteger tg = g_rt_pso_inst.maxTotalThreadsPerThreadgroup;
+          if (tg > 64) tg = 64;
+          if (tg < 1) tg = 1;
+          [ce setComputePipelineState:g_rt_pso_inst];
+          [ce setBytes:&cp length:sizeof(cp) atIndex:0];
+          [ce setBuffer:(id<MTLBuffer>)(uintptr_t)p->inst_buf offset:(NSUInteger)p->inst_off atIndex:1];
+          [ce setBuffer:conv_buf offset:(NSUInteger)p->conv_off atIndex:2];
+          [ce setBuffer:conv_buf offset:(NSUInteger)(p->conv_off + contrib_off) atIndex:3];
+          [ce dispatchThreads:MTLSizeMake(p->num_descs, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+        }
+        if (dst_buf) madeira_rt_encode_write_hdr(ce, dst_buf, p->dst_buf_off, p->dst_as_res_id, contrib_va, 1u);
+        if (fence) [ce updateFence:fence];
+        [ce endEncoding];
+      }
+
+      /* Step 2: Build or Refit the Metal acceleration structure. */
+      MTLAccelerationStructureDescriptor *desc = madeira_rt_make_desc(
+          p->is_tlas, p->build_flags, p->num_descs,
+          (const struct madeira_rt_tri_geom *)(uintptr_t)p->geoms_ptr,
+          conv_buf, p->conv_off, 0);
+      if (!desc) break;
+      MTLAccelerationStructureSizes sz = [dev accelerationStructureSizesWithDescriptor:desc];
+      uint64_t need_scratch = p->is_update ? (uint64_t)sz.refitScratchBufferSize : (uint64_t)sz.buildScratchBufferSize;
+      id<MTLBuffer> scratch = nil;
+      NSUInteger scratch_off = 0;
+      id<MTLBuffer> owned_scratch = nil;
+      if (p->scratch_buf && p->scratch_avail >= need_scratch) {
+        scratch = (id<MTLBuffer>)(uintptr_t)p->scratch_buf;
+        scratch_off = (NSUInteger)p->scratch_off;
+      } else {
+        owned_scratch = madeira_rt_get_scratch(dev, need_scratch);
+        scratch = owned_scratch;
+        scratch_off = 0;
+      }
+      if (!scratch) break;
+
+      id<MTLAccelerationStructureCommandEncoder> ae = [cb accelerationStructureCommandEncoder];
+      if (!ae) { if (owned_scratch) [owned_scratch release]; break; }
+      if (fence) [ae waitForFence:fence];
+      if (p->is_update && src_as) {
+        [ae refitAccelerationStructure:src_as descriptor:desc destination:dst_as scratchBuffer:scratch scratchBufferOffset:scratch_off];
+      } else {
+        [ae buildAccelerationStructure:dst_as descriptor:desc scratchBuffer:scratch scratchBufferOffset:scratch_off];
+      }
+      if (p->post_buf) {
+        [ae writeCompactedAccelerationStructureSize:dst_as toBuffer:(id<MTLBuffer>)(uintptr_t)p->post_buf
+                                             offset:(NSUInteger)p->post_off sizeDataType:MTLDataTypeULong];
+      }
+      if (p->post_shadow) {
+        [ae writeCompactedAccelerationStructureSize:dst_as toBuffer:(id<MTLBuffer>)(uintptr_t)p->post_shadow
+                                             offset:(NSUInteger)p->post_shadow_off sizeDataType:MTLDataTypeULong];
+      }
+      if (fence) [ae updateFence:fence];
+      [ae endEncoding];
+      if (owned_scratch) [owned_scratch release];
+
+      /* Step 3 (BLAS): write 8-byte gpuResourceID into D3D12 DestAccelerationStructureData buffer
+       * so TLAS instance conversion can read it directly on the GPU via *(uint64_t*)blas_va. */
+      if (!p->is_tlas && dst_buf) {
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (ce) {
+          if (fence) [ce waitForFence:fence];
+          madeira_rt_encode_write_hdr(ce, dst_buf, p->dst_buf_off, p->dst_as_res_id, 0, 0u);
+          if (fence) [ce updateFence:fence];
+          [ce endEncoding];
+        }
+      }
+      a->ret = 1;
+    }
+    break;
+  }
+  case 44: {  /* DXR 1.1 Copy CLONE (mode 0) or COMPACT (mode 1) */
+    struct madeira_rt_copy *p = (void *)(uintptr_t)a->ptr;
+    if (!p || !p->device || !p->cb || !p->dst_as || !p->src_as || wmtr_enabled()) break;
+    @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)(uintptr_t)p->device;
+      id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)p->cb;
+      id<MTLFence> fence = p->fence ? (id<MTLFence>)(uintptr_t)p->fence : nil;
+      id<MTLAccelerationStructure> dst_as = (id<MTLAccelerationStructure>)(uintptr_t)p->dst_as;
+      id<MTLAccelerationStructure> src_as = (id<MTLAccelerationStructure>)(uintptr_t)p->src_as;
+      id<MTLBuffer> dst_buf = p->dst_buf ? (id<MTLBuffer>)(uintptr_t)p->dst_buf : nil;
+      if (!madeira_rt_ensure_init(dev)) break;
+
+      id<MTLAccelerationStructureCommandEncoder> ae = [cb accelerationStructureCommandEncoder];
+      if (!ae) break;
+      if (fence) [ae waitForFence:fence];
+      if (p->mode == 1u) {
+        [ae copyAndCompactAccelerationStructure:src_as toAccelerationStructure:dst_as];
+      } else {
+        [ae copyAccelerationStructure:src_as toAccelerationStructure:dst_as];
+      }
+      if (fence) [ae updateFence:fence];
+      [ae endEncoding];
+
+      if (dst_buf) {
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        if (ce) {
+          if (fence) [ce waitForFence:fence];
+          madeira_rt_encode_write_hdr(ce, dst_buf, p->dst_buf_off, p->dst_as_res_id, p->contrib_va, p->is_tlas);
+          if (fence) [ce updateFence:fence];
+          [ce endEncoding];
+        }
+      }
+      a->ret = 1;
+    }
+    break;
+  }
+  case 45: {  /* DXR 1.1 EmitRaytracingAccelerationStructurePostbuildInfo (COMPACTED_SIZE) */
+    struct madeira_rt_postbuild *p = (void *)(uintptr_t)a->ptr;
+    if (!p || !p->cb || !p->src_as || wmtr_enabled()) break;
+    @autoreleasepool {
+      id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)(uintptr_t)p->cb;
+      id<MTLFence> fence = p->fence ? (id<MTLFence>)(uintptr_t)p->fence : nil;
+      id<MTLAccelerationStructure> src_as = (id<MTLAccelerationStructure>)(uintptr_t)p->src_as;
+      id<MTLAccelerationStructureCommandEncoder> ae = [cb accelerationStructureCommandEncoder];
+      if (!ae) break;
+      if (fence) [ae waitForFence:fence];
+      if (p->post_buf) {
+        [ae writeCompactedAccelerationStructureSize:src_as toBuffer:(id<MTLBuffer>)(uintptr_t)p->post_buf
+                                             offset:(NSUInteger)p->post_off sizeDataType:MTLDataTypeULong];
+      }
+      if (p->post_shadow) {
+        [ae writeCompactedAccelerationStructureSize:src_as toBuffer:(id<MTLBuffer>)(uintptr_t)p->post_shadow
+                                             offset:(NSUInteger)p->post_shadow_off sizeDataType:MTLDataTypeULong];
+      }
+      if (fence) [ae updateFence:fence];
+      [ae endEncoding];
+      a->ret = 1;
+    }
+    break;
+  }
+  case 46: {  /* larp28: pack MS+PS AIR mesh_vertex_data varyings for >32KB mesh shaders */
+    extern int madeira_air_pack_mesh_pair(
+        const uint8_t *ms_in, size_t ms_len,
+        const uint8_t *ps_in, size_t ps_len,
+        uint8_t **ms_out, size_t *ms_out_len,
+        uint8_t **ps_out, size_t *ps_out_len,
+        char *note, size_t note_cap);
+    struct madeira_mesh_pack_args *p = (void *)(uintptr_t)a->ptr;
+    uint8_t *mo = NULL, *po = NULL;
+    size_t ml = 0, pl = 0;
+    int rc;
+    if (!p || !p->ms_in || !p->ms_in_len || wmtr_enabled()) break;
+    p->note[0] = '\0';
+    rc = madeira_air_pack_mesh_pair(
+        (const uint8_t *)(uintptr_t)p->ms_in, (size_t)p->ms_in_len,
+        p->ps_in ? (const uint8_t *)(uintptr_t)p->ps_in : NULL,
+        p->ps_in ? (size_t)p->ps_in_len : 0,
+        &mo, &ml, &po, &pl, p->note, sizeof p->note);
+    if (rc == 1 && mo && ml && (!p->ps_in || (po && pl))) {
+      p->ms_out_len = (uint64_t)ml;
+      p->ps_out_len = (uint64_t)pl;
+      if (p->ms_out && ml <= p->ms_out_cap && (!p->ps_in || (p->ps_out && pl <= p->ps_out_cap))) {
+        memcpy((void *)(uintptr_t)p->ms_out, mo, ml);
+        if (p->ps_in && po && pl) memcpy((void *)(uintptr_t)p->ps_out, po, pl);
+        p->status = 1;
+        a->ret = 1;
+      } else {
+        p->status = 2;
+      }
+    } else {
+      p->status = rc;
+    }
+    free(mo);
+    free(po);
+    break;
+  }
+  case 34: {  /* a read-write alias of the caller's pages (winemetal.h) */
+    struct madeira_alias *al = (void *)(uintptr_t)a->ptr;
+    vm_address_t alias = 0;
+    vm_prot_t cur = 0, max = 0;
+    kern_return_t kr;
+    if (!al || !al->addr || !al->len || wmtr_enabled()) break;
+    alias = (vm_address_t)(al->addr + al->len);   /* a hint: above the source, not in the program's own area below it */
+    kr = vm_remap(mach_task_self(), &alias, (vm_size_t)al->len, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                  (vm_address_t)al->addr, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), alias, (vm_size_t)al->len, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+    if (kr == KERN_SUCCESS) { al->alias = (uint64_t)alias; a->ret = 1; }
+    else if (alias) vm_deallocate(mach_task_self(), alias, (vm_size_t)al->len);
+    fprintf(stderr, "[winemetal] alias of %#llx +%llu MB: %s %#llx (kr %d, max prot %d)\n", (unsigned long long)al->addr,
+            (unsigned long long)(al->len >> 20), kr == KERN_SUCCESS ? "at" : "FAILED", (unsigned long long)al->alias, kr, max);
+    break;
+  }
+  case 35: {  /* free an op 34 alias */
+    struct madeira_alias *al = (void *)(uintptr_t)a->ptr;
+    if (!al || !al->alias || !al->len || wmtr_enabled()) break;
+    a->ret = vm_deallocate(mach_task_self(), (vm_address_t)al->alias, (vm_size_t)al->len) == KERN_SUCCESS;
+    break;
+  }
   default: break;
   }
   return STATUS_SUCCESS;
@@ -7620,6 +8623,7 @@ _MTLDevice_newPlacementHeap(void *obj) {
     hd.storageMode = ((params->options & 0x30) == WMTResourceStorageModePrivate) ? MTLStorageModePrivate : MTLStorageModeShared;
     hd.hazardTrackingMode = MTLHazardTrackingModeTracked;
     params->ret = (obj_handle_t)[(id<MTLDevice>)params->device newHeapWithDescriptor:hd];
+    wmt_gpu_owner((id)(uintptr_t)params->ret, params->size);
     [hd release];
   }
   return STATUS_SUCCESS;
@@ -7747,7 +8751,7 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
     NSError *e = nil;
     BOOL tess = NO;
     int vsz = (int)g->gs_vertex_size_bytes;
-    if (!Ls || !Lv || !Lg || (g->fragment_function[0] && !Lf)) {
+    if (!Lv || !Lg || (g->fragment_function[0] && !Lf)) {
       fprintf(stderr, "[winemetal] ml1138 geometry pipeline: missing library (stage-in %d vertex %d geometry %d fragment %d)\n",
               !!Ls, !!Lv, !!Lg, !!Lf);
       return STATUS_SUCCESS;
@@ -7779,8 +8783,8 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
       MTLFunctionConstantValues *hc = [[[MTLFunctionConstantValues alloc] init] autorelease];
       BOOL on = YES;
       float mtf = g->max_tessellation_factor;
-      if (!Lh || !Ld) {
-        fprintf(stderr, "[winemetal] DXIL tessellation pipeline: missing library (hull %d domain %d)\n", !!Lh, !!Ld);
+      if (!Ls || !Lh || !Ld) {
+        fprintf(stderr, "[winemetal] DXIL tessellation pipeline: missing library (stage-in %d hull %d domain %d)\n", !!Ls, !!Lh, !!Ld);
         return STATUS_SUCCESS;
       }
       fsi = [[Ls newFunctionWithName:Ls.functionNames.firstObject] autorelease];
@@ -7839,7 +8843,7 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
     }
 
     cv = [[[MTLFunctionConstantValues alloc] init] autorelease];
-    fsi = [[Ls newFunctionWithName:Ls.functionNames.firstObject] autorelease];
+    fsi = Ls ? [[Ls newFunctionWithName:Ls.functionNames.firstObject] autorelease] : nil;
     [cv setConstantValue:&tess type:MTLDataTypeBool withName:@"tessellationEnabled"];
     fo = [[Lv newFunctionWithName:[NSString stringWithFormat:@"%s.dxil_irconverter_object_shader", g->vertex_function]
                    constantValues:cv error:&e] autorelease];
@@ -7854,7 +8858,7 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
               e ? [[e localizedDescription] UTF8String] : "?");
     if (g->fragment_function[0])
       ff = [[Lf newFunctionWithName:[NSString stringWithUTF8String:g->fragment_function]] autorelease];
-    if (!fsi || !fo || !fm || (g->fragment_function[0] && !ff)) {
+    if ((Ls && !fsi) || !fo || !fm || (g->fragment_function[0] && !ff)) {
       fprintf(stderr, "[winemetal] ml1138 geometry pipeline REFUSED: stage-in %d object %d mesh %d fragment %d\n",
               !!fsi, !!fo, !!fm, !!ff);
       return STATUS_SUCCESS;
@@ -7864,7 +8868,7 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
     d.fragmentFunction = ff;
     if (!madeira_null_fs_fix((id<MTLDevice>)params->device, d, "geometry-emulation"))   /* madeira-bcd */
       return STATUS_SUCCESS;
-    {
+    if (fsi) {
       MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions];
       lf.functions = @[ fsi ];
       d.objectLinkedFunctions = lf;
@@ -7874,9 +8878,10 @@ _MTLDevice_newGeometryEmulationPipelineState(void *obj) {
                                                                                                     options:MTLPipelineOptionNone
                                                                                                  reflection:nil
                                                                                                       error:&e];
-    if (!params->ret_pso)
+    if (!params->ret_pso) {
+      if (e) params->ret_error = (obj_handle_t)[e retain];
       fprintf(stderr, "[winemetal] ml1138 geometry pipeline: %s\n", e ? [[e localizedDescription] UTF8String] : "?");
-    else {
+    } else {
       static unsigned said;
       if (said++ < 4)
         fprintf(stderr, "[winemetal] ml1138 local geometry pipeline OK: vs '%s' gs '%s' ps '%s', vertex %u B\n",
